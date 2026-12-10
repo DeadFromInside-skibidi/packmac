@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a .dmg, .pkg, HFS+, BOM, XAR, or .app inspection bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Build Host OS & Target macOS Version
+      description: Output of `python --version`, `packmac --version`, and target macOS release if tested on a Mac
+      placeholder: "Windows 11, Python 3.12, packmac 0.1.0, macOS 14 Sonoma"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: artifact
+    attributes:
+      label: Artifact Type
+      options:
+        - UDIF .dmg
+        - Flat component .pkg
+        - Product archive .pkg (--product)
+        - .app / Mach-O inspection
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Command Output / Verification Error
+      render: text
+    validations:
+      required: true

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: README & Format Matrix
+    url: https://github.com/DeadFromInside-skibidi/packmac/blob/main/README.md
+    about: Supported CLI flags and binary format specs
