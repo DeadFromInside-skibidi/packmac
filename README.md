@@ -8,82 +8,91 @@
 
 [![CI](https://github.com/DeadFromInside-skibidi/packmac/actions/workflows/ci.yml/badge.svg)](https://github.com/DeadFromInside-skibidi/packmac/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://python.org)
-[![Platform: Windows | Linux | macOS](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D6)](#)
+[![macOS Packaging](https://img.shields.io/badge/Domain-macOS%20DMG%20%2F%20PKG-333333?logo=apple&logoColor=white)](#)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Pure%20Stdlib-2ea44f)](#)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[Why PackMac?](#-why-packmac) · [Architecture](#-how-packmac-works) · [Quick Start](#-quick-start) · [CLI Reference](#-cli-reference) · [Format Matrix](#-format-support-matrix) · [CI Integration](#-github-actions-ci-recipe) · [FAQ](#-troubleshooting--faq)
+[Plain-English Guide](#-plain-english-guide) · [Why PackMac?](#-why-packmac) · [Architecture](#-architecture-explained) · [Core Logic](#-core-logic-explained) · [How to Use](#-how-to-use) · [CLI Reference](#-cli-reference) · [CI Recipe](#-github-actions-ci-recipe) · [FAQ](#-troubleshooting--faq)
 
 </div>
 
 ---
 
+## 🌍 Plain-English Guide
+
+Say you cross-compiled a macOS app (`.app` folder) from Windows or Linux using Go, Rust, Zig, Godot, or Qt. You'd think distributing it as a clean `.dmg` (where users drag your app to `/Applications`) or `.pkg` installer is simple — except Apple's tools (`hdiutil`, `pkgbuild`, `productbuild`, `mkbom`) **only exist on macOS**. Worse, copying `.app` bundles on Windows NTFS wipes the Linux/macOS `+x` "runnable" flag inside `Contents/MacOS/`, so macOS users see *"damaged or cannot be opened"*.
+
+**PackMac** builds Apple's `.dmg` disk images and `.pkg` installers cleanly from raw binary specs in Python — automatically restoring `+x` permissions on executables and verifying every checksum and file tree offline.
+
+---
+
 ## 💡 Why PackMac?
-
-Cross-compiling a macOS app from Windows or Linux (in Go, Rust, Zig, Godot, Qt, or Electron) gets you a `.app` folder — and then packaging stalls:
-
-- Apple's `hdiutil`, `pkgbuild`, `productbuild`, and `mkbom` only exist on macOS.
-- Staging `.app` directories on Windows NTFS drops the POSIX `+x` executable bit inside `Contents/MacOS/`, making downloaded apps refuse to launch on macOS.
 
 | macOS-Only Workflow | PackMac |
 |---|---|
-| Rent a macOS CI runner just to run `hdiutil create` or `pkgbuild` | Builds UDIF `.dmg` and flat XAR `.pkg` directly on Windows, Linux, or macOS |
-| Windows ZIP strips `+x` on `Contents/MacOS/*` & scripts | Detects Mach-O (`0xFEEDFACE` / `0xFEEDFACF` / `0xCAFEBABE`) & `#!` scripts and sets `0755` automatically |
-| Corrupted archive offsets go unnoticed until someone opens it on a Mac | Built-in `packmac verify` checks UDIF `koly`/`mish`, HFS+ headers/B-trees, XAR checksums, `BOMStore`, & CPIO payloads |
-
-### 🎯 Who Is PackMac For?
-- **Indie cross-platform developers** shipping `.dmg` drag-to-Applications images or `.pkg` installers directly from Windows/Linux builds.
-- **CI pipelines** producing macOS archives without allocating macOS runners exclusively for archive assembly.
+| Rent a macOS CI runner just for `hdiutil create` or `pkgbuild` | Builds compressed UDIF `.dmg` and flat XAR `.pkg` directly on Windows, Linux, or macOS |
+| Staging `.app` on NTFS drops `+x` permissions on `Contents/MacOS/*` | Detects Mach-O (`0xFEEDFACE` / `0xFEEDFACF` / `0xCAFEBABE`) & `#!` scripts and sets `0755` automatically |
+| Corrupt archive headers aren't caught until tested on a Mac | Built-in `packmac verify` parses & checks UDIF `koly`/`mish`, HFS+ B-trees, XAR SHA-1 TOC, `BOMStore`, & CPIO |
 
 ---
 
-## 🏗️ How PackMac Works
+## 🏗️ Architecture Explained
 
 ```mermaid
 flowchart LR
-    APP["MyApp.app Stage"] --> CHK["packmac.macho<br/>Info.plist + Mach-O Check<br/>Auto +x on Executables"]
-    CHK -->|packmac dmg| HFS["packmac.hfsplus<br/>TN1150 Header + Bitmap +<br/>Multi-Leaf Catalog B-Tree"]
+    APP["MyApp.app Stage"] --> MAC["packmac.macho<br/>Info.plist + Mach-O Check<br/>Auto +x on Executables"]
+    MAC -->|packmac dmg| HFS["packmac.hfsplus<br/>TN1150 Header + Bitmap +<br/>Multi-Leaf Catalog B-Tree"]
     HFS --> DMG["packmac.dmg<br/>zlib blkx mish Plist +<br/>CRC32 + koly Trailer (.dmg)"]
-    CHK -->|packmac pkg| CPIO["packmac.cpio_odc + bom<br/>gzipped 070707 Payload +<br/>Apple BOMStore + PackageInfo"]
-    CPIO --> PKG["packmac.xar / pkg<br/>xar! Container + Optional<br/>Distribution XML (.pkg)"]
+    MAC -->|packmac pkg| PKP["packmac.cpio_odc + bom<br/>gzipped 070707 Payload +<br/>Apple BOMStore + PackageInfo"]
+    PKP --> PKG["packmac.xar + pkg<br/>xar! Container + Optional<br/>Distribution XML (.pkg)"]
 ```
 
----
-
-## ✨ Format Support Matrix
-
-| Artifact | Underlying Standards Implemented |
+| Module | Responsibility |
 |---|---|
-| 💿 **UDIF `.dmg`** | Primary & Alternate HFS+ (`H+` v4) Volume Headers, allocation bitmap, empty Extents B-tree, multi-leaf + index Catalog B-tree, `blkx` XML plist (`mish` zlib chunks), `koly` 512-byte trailer, CRC-32 checksums, `/Applications` symlink |
-| 📦 **Flat `.pkg`** | Apple `xar!` envelope (SHA-1 TOC + heap checksums), big-endian `BOMStore` (`BomInfo`, `Paths`, empty index trees), gzipped ASCII `070707` `odc` CPIO `Payload`, `PackageInfo` XML, CRLF → LF normalized `Scripts` |
-| 🧩 **Product `.pkg`** | `--product` wraps component streams inside `<installer-gui-script minSpecVersion="2">` (`Distribution` XML) + `<bundle>.pkg/` subpaths |
-| 🍎 **`.app` & Mach-O** | Checks `Contents/Info.plist` (`CFBundleIdentifier`, `CFBundleExecutable`), thin 32/64-bit Mach-O & `0xCAFEBABE` Universal Fat headers (`x86`, `x86_64`, `arm64`) |
+| `packmac/hfsplus.py` | TN1150 HFS+ (`H+` v4) volume builder & reader (primary/backup headers, allocation bitmap, empty extents, multi-leaf+index catalog B-tree) |
+| `packmac/dmg.py` | Apple UDIF `.dmg` compressor (`CHUNK_ZERO` / `CHUNK_ZLIB` / `CHUNK_RAW` `mish` chunks, `blkx` XML plist, `koly` 512B trailer, CRC-32) |
+| `packmac/cpio_odc.py` | POSIX ASCII `070707` (`odc`) CPIO + gzip archiver & parser for `.pkg` `Payload` and `Scripts` |
+| `packmac/bom.py` | Apple big-endian `BOMStore` (`BomInfo`, `Paths` B-tree, `HLIndex`, `VIndex`, `Size64`) writer & parser |
+| `packmac/xar.py` | Apple `xar!` (eXtensible ARchive) envelope writer & verifier with SHA-1 TOC + heap checksums |
+| `packmac/pkg.py` | Component `.pkg` and `--product` `Distribution` product archive builder & verifier |
+| `packmac/macho.py` | Thin 32/64-bit Mach-O + `0xCAFEBABE` Universal Fat inspector & `.app` bundle validator |
 
 ---
 
-## ⚡ Quick Start
+## ⚙️ Core Logic Explained
+
+1. **HFS+ (TN1150) Volume & B-Tree Layout (`packmac.hfsplus`)**: Maps files, directories, and symlinks (like `/Applications`) to Catalog Node IDs (`CNID >= 16`), packs big-endian UTF-16BE sorted catalog leaf records (spanning multiple 8 KiB leaf nodes + level-2 index node automatically when item counts grow), updates the MSB-first allocation bitmap, and mirrors the 512-byte Volume Header to block `total_blocks - 1`.
+2. **UDIF Chunked Compression (`packmac.dmg`)**: Splits the HFS+ disk into 1 MiB sector runs (`DEFAULT_CHUNK_SECTORS = 2048`), encoding zero blocks as `CHUNK_ZERO` and data runs as `CHUNK_ZLIB` (zlib level 6), serializing the `mish` chunk descriptor table into a base64 `blkx` resource-fork plist, and computing both data and master CRC-32 checksums inside the trailing 512-byte `koly` header.
+3. **Flat `.pkg` XAR + BOMStore (`packmac.pkg`)**: Writes file payloads as a gzipped POSIX `070707` `odc` CPIO (`Payload`), constructs an Apple `BOMStore` path B-tree (`Bom`), formats `PackageInfo` (and optional `Distribution` XML under `--product`), and wraps all streams in an SHA-1 verified `xar!` archive.
+
+> [!NOTE]
+> Output structures are verified with PackMac's own spec-based HFS+, UDIF, XAR, `BOMStore`, and `070707` CPIO parsers on Windows; test mounting/installing on macOS when shipping production signed releases.
+
+---
+
+## 🚀 How to Use
 
 ```powershell
 pip install git+https://github.com/DeadFromInside-skibidi/packmac
 
-# 1. Validate .app bundle integrity
+# 1. Inspect .app structure & Mach-O architectures
 packmac inspect dist\stage\MyApp.app
 
-# 2. Build a compressed UDIF .dmg (with /Applications symlink)
+# 2. Build a compressed UDIF .dmg with /Applications symlink
 packmac dmg dist\stage -o dist\MyApp.dmg --volume "MyApp"
 
-# 3. Build a flat component .pkg or GUI product archive (--product)
+# 3. Build a flat .pkg component or GUI Product Archive (--product)
 packmac pkg dist\stage -o dist\MyApp.pkg --id com.example.myapp --version 1.2.0 --product --title "MyApp Installer"
 
-# 4. Inspect & verify headers/checksums
-packmac inspect dist\MyApp.dmg
+# 4. Verify checksums, B-trees & payloads
+packmac verify dist\MyApp.dmg
 packmac verify dist\MyApp.pkg
 ```
 
-*(Zero external dependencies — Python 3.10+ stdlib only. If `packmac` isn't on `PATH`, run `python -m packmac`.)*
+*(If `packmac` is not on Windows `PATH`, run `python -m packmac ...` instead.)*
 
 <details>
-<summary>📋 Sample <code>packmac dmg</code>, <code>pkg</code> &amp; <code>inspect</code> Output</summary>
+<summary>📋 Sample Output (<code>packmac dmg</code>, <code>pkg</code> &amp; <code>inspect</code>)</summary>
 
 ```text
 App bundle: dist\stage\Smoke.app
@@ -111,17 +120,17 @@ XAR PKG: 4 entries
 
 | Command | Options | Purpose |
 |---|---|---|
-| `packmac dmg <source>` | `-o <out.dmg>` *(req)*, `--volume <name>`, `--no-applications-link` | Package `<source>` directory / `.app` into a compressed UDIF `.dmg` wrapping an HFS+ volume |
-| `packmac pkg <source>` | `-o <out.pkg>` *(req)*, `--id <bundle-id>` *(req)*, `--version <ver>`, `--install-location <path>`, `--scripts <dir>`, `--product`, `--title <name>` | Build a flat `.pkg` installer (`--product` adds `Distribution` XML wrapper) |
-| `packmac inspect <target>` | — | Inspect `.dmg` HFS+ entries/modes, `.pkg` XAR members, `.app` layout, or Mach-O architectures |
-| `packmac verify <target>` | — | Verify `.dmg`, `.pkg`, or `.app` structural headers and checksums (exits `1` on error) |
+| `packmac dmg <source>` | `-o <out.dmg>` *(req)*, `--volume <name>`, `--no-applications-link` | Build compressed UDIF `.dmg` wrapping an HFS+ volume |
+| `packmac pkg <source>` | `-o <out.pkg>` *(req)*, `--id <bundle-id>` *(req)*, `--version`, `--install-location`, `--scripts <dir>`, `--product`, `--title` | Build flat `.pkg` installer (`--product` emits `Distribution` product archive) |
+| `packmac inspect <target>` | — | Inspect `.dmg` HFS+ entries/modes, `.pkg` XAR streams, `.app` bundle, or Mach-O headers |
+| `packmac verify <target>` | — | Verify `.dmg`, `.pkg`, or `.app` structural integrity and checksums (exits `1` on error) |
 
 ---
 
 ## 🤖 GitHub Actions CI Recipe
 
 ```yaml
-- name: Package macOS .dmg and .pkg artifacts on Linux
+- name: Package macOS .dmg and .pkg artifacts on Ubuntu
   run: |
     pip install git+https://github.com/DeadFromInside-skibidi/packmac
     packmac verify build/mac-stage/MyApp.app
@@ -133,19 +142,12 @@ XAR PKG: 4 entries
 
 ---
 
-## 🛠️ Troubleshooting & Verification Scope
+## 🛠️ Troubleshooting & FAQ
 
 <details>
-<summary><strong>What about Apple code signing, notarization, and Gatekeeper?</strong></summary>
+<summary><strong>Does PackMac handle Apple code signing and notarization?</strong></summary>
 
-PackMac does **not** perform Apple code signing or notarization (`codesign` / `notarytool` require Apple cryptographic tooling and Apple Developer notarization submission). Unsigned `.app`/`.dmg`/`.pkg` builds trigger Gatekeeper warnings on macOS unless subsequently signed/notarized or approved by the user (`xattr -cr` / Right-click → Open).
-
-</details>
-
-<details>
-<summary><strong>Verification Scope</strong></summary>
-
-All automated unit tests validate `.dmg` and `.pkg` artifacts on Windows/Linux using PackMac's own spec-based HFS+, UDIF, XAR, `BOMStore`, and `070707` CPIO parsers; when shipping production releases, mount and test `.dmg` (`hdiutil verify`) / `.pkg` (`installer`) on macOS before publishing.
+No — Apple `codesign` and `notarytool` require Apple cryptographic tooling and Apple Developer notarization services. Unsigned apps trigger Gatekeeper on macOS until signed/notarized or explicitly approved by the user (`xattr -cr` / Right-click → Open).
 
 </details>
 
