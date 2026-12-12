@@ -21,14 +21,17 @@ python -m unittest discover -s tests -v
 
 | Module | Responsibility |
 |---|---|
-| `packmac/hfsplus.py` | TN1150 HFS+ volume header, bitmap, Catalog B-tree (multi-leaf + index) & reader |
+| `packmac/stage.py` | Shared `.app`/staging collector preserving `*.app/` root, symlinks, and script LF cleanup |
+| `packmac/hfsplus.py` | TN1150 HFS+ volume header, bitmap, Catalog B-tree (multi-leaf + multi-level index) & reader |
 | `packmac/dmg.py` | Apple UDIF `.dmg` writer (`zlib` `blkx` chunks, `mish` plist, `koly` trailer, CRC-32) & verifier |
 | `packmac/cpio_odc.py` | POSIX ASCII `070707` (`odc`) CPIO + gzip encoder & parser for `.pkg` `Payload`/`Scripts` |
 | `packmac/bom.py` | Apple big-endian `BOMStore` (`BomInfo`, `Paths`, empty index trees) writer & parser |
-| `packmac/xar.py` | Apple `xar!` archive writer & verifier with SHA-1 TOC/heap checksums |
+| `packmac/xar.py` | Apple `xar!` archive writer & verifier with TOC/archived/extracted checksums |
 | `packmac/pkg.py` | Flat `.pkg` component builder + `--product` `Distribution` product archive builder |
 | `packmac/macho.py` | Mach-O 32/64 & `0xCAFEBABE` Universal Fat inspector + `.app` bundle validator |
-| `packmac/__main__.py` | `packmac` CLI (`dmg`, `pkg`, `inspect`, `verify`) |
+| `packmac/inspector.py` | Shared `.dmg`/`.pkg`/`.app`/Mach-O inspection helper |
+| `packmac/gui.py` | Desktop Tkinter GUI multitool (`packmac gui`) |
+| `packmac/__main__.py` | `packmac` CLI (`dmg`, `pkg`, `inspect`, `verify`, `gui`) |
 
 ---
 

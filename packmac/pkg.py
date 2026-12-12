@@ -15,6 +15,7 @@ from typing import Dict, List, Optional
 
 from .bom import BomEntry, build_bom, parse_bom
 from .cpio_odc import OdcEntry, build_odc_cpio, parse_odc_cpio
+from .stage import collect_stage, sanitize_script_bytes
 from .xar import build_xar, parse_xar
 
 
@@ -27,35 +28,39 @@ def build_pkg(
     scripts_dir: Optional[str] = None,
     product_archive: bool = False,
     title: Optional[str] = None,
+    host_architectures: str = "x86_64,arm64",
     epoch: Optional[int] = None,
 ) -> int:
-    """Create a macOS ``.pkg`` installer from *source_dir*."""
+    """Create a macOS ``.pkg`` installer from *source_dir* (or directly a ``.app``)."""
+    if not identifier.strip():
+        raise ValueError("Package identifier cannot be empty")
     ts = int(epoch if epoch is not None else time.time())
-    base = os.path.normpath(source_dir)
     odc_entries: List[OdcEntry] = [OdcEntry(name=".", mode=0o040755, mtime=ts)]
     bom_entries: List[BomEntry] = []
     total_bytes = 0
 
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames.sort()
-        rel_dir = os.path.relpath(dirpath, base).replace("\\", "/")
-        if rel_dir != ".":
-            odc_entries.append(OdcEntry(name=rel_dir, mode=0o040755, nlink=2, mtime=ts))
-            bom_entries.append(BomEntry(path=rel_dir, mode=0o040755, mtime=ts, is_dir=True))
-        for fn in sorted(filenames):
-            full = os.path.join(dirpath, fn)
-            rel_f = fn if rel_dir == "." else f"{rel_dir}/{fn}"
-            with open(full, "rb") as fh:
-                data = fh.read()
-            is_exec = (
-                "/Contents/MacOS/" in ("/" + rel_f)
-                or data[:2] == b"#!"
-                or data[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+    for item in collect_stage(source_dir):
+        if item.is_dir:
+            odc_entries.append(OdcEntry(name=item.rel_path, mode=0o040755, nlink=2, mtime=ts))
+            bom_entries.append(BomEntry(path=item.rel_path, mode=0o040755, mtime=ts, is_dir=True))
+        elif item.is_symlink:
+            tbytes = item.link_target.encode("utf-8")
+            odc_entries.append(OdcEntry(name=item.rel_path, mode=0o120777, mtime=ts, data=tbytes))
+            bom_entries.append(
+                BomEntry(
+                    path=item.rel_path,
+                    mode=0o120777,
+                    size=len(tbytes),
+                    mtime=ts,
+                    is_symlink=True,
+                    link_target=item.link_target,
+                )
             )
-            mode = 0o100755 if is_exec else 0o100644
-            odc_entries.append(OdcEntry(name=rel_f, mode=mode, mtime=ts, data=data))
-            bom_entries.append(BomEntry(path=rel_f, mode=mode, size=len(data), mtime=ts))
-            total_bytes += len(data)
+        else:
+            mode = 0o100000 | (item.mode & 0o7777)
+            odc_entries.append(OdcEntry(name=item.rel_path, mode=mode, mtime=ts, data=item.data))
+            bom_entries.append(BomEntry(path=item.rel_path, mode=mode, size=len(item.data), mtime=ts))
+            total_bytes += len(item.data)
 
     payload = build_odc_cpio(odc_entries, compress_gzip=True)
     bom = build_bom(bom_entries)
@@ -85,7 +90,7 @@ def build_pkg(
             if not os.path.isfile(hp):
                 continue
             with open(hp, "rb") as fh:
-                raw = fh.read().replace(b"\r\n", b"\n")
+                raw = sanitize_script_bytes(fh.read())
             scr_entries.append(OdcEntry(name=fn, mode=0o100755, mtime=ts, data=raw))
             if fn in ("preinstall", "postinstall"):
                 ET.SubElement(scr_el, fn, file=f"./{fn}")
@@ -98,7 +103,13 @@ def build_pkg(
         comp_name = f"{identifier}.pkg"
         dist_root = ET.Element("installer-gui-script", minSpecVersion="2")
         ET.SubElement(dist_root, "title").text = title or identifier
-        ET.SubElement(dist_root, "options", customize="never", require_scripts="false", hostArchitectures="x86_64,arm64")
+        ET.SubElement(
+            dist_root,
+            "options",
+            customize="never",
+            require_scripts="false",
+            hostArchitectures=host_architectures,
+        )
         co = ET.SubElement(dist_root, "choices-outline")
         ET.SubElement(co, "line", choice="default")
         ch = ET.SubElement(dist_root, "choice", id="default", title=title or identifier)
@@ -130,6 +141,7 @@ def verify_pkg(pkg_path: str) -> List[str]:
             return probs
         prefix = ""
         if "Distribution" in files:
+            ET.fromstring(files["Distribution"])
             for k in files:
                 if k.endswith("/PackageInfo"):
                     prefix = k[:-len("PackageInfo")]
@@ -139,11 +151,19 @@ def verify_pkg(pkg_path: str) -> List[str]:
                 probs.append(f"PKG missing {prefix + req}")
         if probs:
             return probs
-        ET.fromstring(files[prefix + "PackageInfo"])
-        parse_bom(files[prefix + "Bom"])
+        pi_root = ET.fromstring(files[prefix + "PackageInfo"])
+        if not pi_root.attrib.get("identifier") or not pi_root.attrib.get("version"):
+            probs.append("PackageInfo missing identifier or version attribute")
+        bom_info = parse_bom(files[prefix + "Bom"])
         entries = parse_odc_cpio(files[prefix + "Payload"])
         if not entries:
             probs.append("PKG Payload CPIO archive is empty")
+        elif bom_info["paths"] != len(entries):
+            probs.append(f"PKG Bom path count ({bom_info['paths']}) does not match Payload ({len(entries)})")
+        if prefix + "Scripts" in files:
+            scr = parse_odc_cpio(files[prefix + "Scripts"])
+            if not scr:
+                probs.append("PKG Scripts CPIO archive is empty")
         return probs
     except Exception as exc:
         return [str(exc)]

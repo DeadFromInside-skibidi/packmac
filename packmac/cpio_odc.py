@@ -8,7 +8,6 @@ macOS ``installer`` / ``pkgbuild`` expects ``Payload`` archives inside
 from __future__ import annotations
 
 import gzip
-import io
 from dataclasses import dataclass
 from typing import List
 
@@ -40,7 +39,8 @@ def build_odc_cpio(entries: List[OdcEntry], compress_gzip: bool = True) -> bytes
     """Serialize *entries* into a POSIX ``070707`` CPIO stream."""
     buf = bytearray()
     for idx, e in enumerate(sorted(entries, key=lambda x: x.name), 1):
-        name = "." if e.name in ("", "/", ".") else ("./" + e.name.lstrip("./"))
+        clean = e.name.removeprefix("./").lstrip("/")
+        name = "." if e.name in ("", "/", ".") or not clean else ("./" + clean)
         nbytes = name.encode("utf-8") + b"\x00"
         ino = e.ino or idx
         hdr = (
@@ -70,6 +70,7 @@ def build_odc_cpio(entries: List[OdcEntry], compress_gzip: bool = True) -> bytes
 
 
 def parse_odc_cpio(data: bytes) -> List[OdcEntry]:
+    """Parse a raw or gzipped POSIX ``070707`` CPIO archive."""
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
     pos = 0
@@ -87,10 +88,14 @@ def parse_odc_cpio(data: bytes) -> List[OdcEntry]:
         namesz = int(hdr[59:65], 8)
         filesz = int(hdr[65:76], 8)
         pos += 76
+        if pos + namesz > len(data):
+            raise ValueError("Truncated odc CPIO entry name")
         name = data[pos: pos + namesz].rstrip(b"\x00").decode("utf-8", "replace")
         pos += namesz
         if name == TRAILER:
             break
+        if pos + filesz > len(data):
+            raise ValueError(f"Truncated odc CPIO payload for {name!r}")
         payload = data[pos: pos + filesz]
         pos += filesz
         out.append(OdcEntry(name=name, mode=mode, uid=uid, gid=gid, nlink=nlink, mtime=mtime, ino=ino, data=payload))

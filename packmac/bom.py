@@ -41,15 +41,35 @@ def build_bom(entries: List[BomEntry]) -> bytes:
         blocks.append(data)
         return len(blocks) - 1
 
-    # Assign numeric IDs and build parent map
+    # Normalize paths and synthesize missing intermediate parent directories
+    by_path: Dict[str, BomEntry] = {}
+    for e in entries:
+        clean = e.path.removeprefix("./").lstrip("/")
+        if not clean or clean == ".":
+            continue
+        parts = clean.split("/")
+        for i in range(1, len(parts)):
+            d = "/".join(parts[:i])
+            if d not in by_path:
+                by_path[d] = BomEntry(path=d, mode=0o040755, is_dir=True, mtime=e.mtime)
+        by_path[clean] = BomEntry(
+            path=clean,
+            mode=e.mode,
+            uid=e.uid,
+            gid=e.gid,
+            size=e.size,
+            mtime=e.mtime,
+            is_dir=e.is_dir,
+            is_symlink=e.is_symlink,
+            link_target=e.link_target,
+        )
+
     path_ids: Dict[str, int] = {".": 1}
-    sorted_entries = sorted(entries, key=lambda e: (e.path.count("/"), e.path))
+    sorted_entries = sorted(by_path.values(), key=lambda e: (e.path.count("/"), e.path))
     next_id = 2
     norm_entries: List[Tuple[int, int, str, BomEntry]] = []
     for e in sorted_entries:
-        p = "." if e.path in ("", "/", ".") else ("./" + e.path.lstrip("./"))
-        if p == ".":
-            continue
+        p = "./" + e.path
         pid = path_ids.get(p)
         if pid is None:
             pid = next_id
@@ -60,14 +80,8 @@ def build_bom(entries: List[BomEntry]) -> bytes:
         base_name = p.rsplit("/", 1)[-1]
         norm_entries.append((pid, parent_id, base_name, e))
 
-    # Build Paths leaf node (kBOMPathInfo1 + PathInfo2 value, key = parent_id + name)
-    # BOMTree leaf node: isLeaf(u16=1), count(u16), forward(u32=0), backward(u32=0), then count*(val_idx(u32), key_idx(u32))
     kv_pairs: List[Tuple[int, int]] = []
-    # Root "." entry (id=1, parent=0)
-    root_info2 = struct.pack(
-        ">BBHHHIIIIBII",
-        2, 1, 3, 0o040755, 0, 0, 0, 0, 0, 1, 0, 0,
-    )
+    root_info2 = struct.pack(">BBHHHIIIIBII", 2, 1, 3, 0o040755, 0, 0, 0, 0, 0, 1, 0, 0)
     root_i2_blk = add_block(root_info2)
     root_i1_blk = add_block(struct.pack(">II", 1, root_i2_blk))
     root_key_blk = add_block(struct.pack(">I", 0) + b".\x00")
@@ -76,8 +90,6 @@ def build_bom(entries: List[BomEntry]) -> bytes:
     for pid, parent_id, bname, e in norm_entries:
         btype = 2 if e.is_dir else (3 if e.is_symlink else 1)
         link_b = (e.link_target.encode("utf-8") + b"\x00") if e.is_symlink else b""
-        # BOMPathInfo2: type(B), unk0(B=1), arch(H=3), mode(H), unk2(H=0), uid(I), gid(I), mtime(I), size(I), unk1(B=1), csum/dev(I), linkLen(I)
-        # Wait: pack cleanly matching Apple BOM format
         info2 = struct.pack(
             ">BBHHHIIIIBII",
             btype, 1, 3, e.mode & 0xFFFF, 0, e.uid, e.gid, e.mtime, e.size, 1,
@@ -113,7 +125,6 @@ def build_bom(entries: List[BomEntry]) -> bytes:
         ("Size64", s64_tree),
     ]
 
-    # Assemble BOMStore payload
     header_size = 512
     heap = bytearray(header_size)
     table: List[Tuple[int, int]] = [(0, 0)]

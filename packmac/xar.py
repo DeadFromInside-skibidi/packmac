@@ -75,6 +75,8 @@ def parse_xar(data: bytes) -> Tuple[Dict[str, bytes], List[str]]:
         return {}, [f"invalid XAR magic: {magic!r}"]
     if ver != 1 or hdr_sz < XAR_HEADER_SIZE:
         problems.append(f"unexpected XAR header version={ver}, size={hdr_sz}")
+    if hdr_sz + toc_c_len > len(data):
+        return {}, problems + ["XAR compressed TOC truncated"]
     toc_comp = data[hdr_sz: hdr_sz + toc_c_len]
     heap = data[hdr_sz + toc_c_len:]
     toc_xml = zlib.decompress(toc_comp)
@@ -105,14 +107,23 @@ def parse_xar(data: bytes) -> Tuple[Dict[str, bytes], List[str]]:
             continue
         off = int(del_el.findtext("offset", "0"))
         length = int(del_el.findtext("length", "0"))
-        payload = heap[off: off + length]
-        enc = del_el.find("encoding")
-        if enc is not None and enc.attrib.get("style") == "application/x-gzip":
-            payload = zlib.decompress(payload)
+        if off + length > len(heap):
+            problems.append(f"XAR heap out of bounds for {name}")
+            continue
+        raw_slice = heap[off: off + length]
         ar_ck = del_el.find("archived-checksum")
         if ar_ck is not None and ar_ck.text:
             style = ar_ck.attrib.get("style", digest_name)
-            if hashlib.new(style, heap[off: off + length]).hexdigest() != ar_ck.text.strip():
+            if hashlib.new(style, raw_slice).hexdigest() != ar_ck.text.strip():
                 problems.append(f"XAR archived checksum mismatch for {name}")
+        payload = raw_slice
+        enc = del_el.find("encoding")
+        if enc is not None and enc.attrib.get("style") == "application/x-gzip":
+            payload = zlib.decompress(payload)
+        ex_ck = del_el.find("extracted-checksum")
+        if ex_ck is not None and ex_ck.text:
+            style = ex_ck.attrib.get("style", digest_name)
+            if hashlib.new(style, payload).hexdigest() != ex_ck.text.strip():
+                problems.append(f"XAR extracted checksum mismatch for {name}")
         files[name] = payload
     return files, problems

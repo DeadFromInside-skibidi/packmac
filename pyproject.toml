@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "packmac"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-Python macOS .dmg (UDIF + HFS+), .pkg (XAR + BOM + odc CPIO), and .app bundle builder & verifier on Windows/Linux"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,6 +28,7 @@ dependencies = []
 
 [project.scripts]
 packmac = "packmac.__main__:main"
+packmac-gui = "packmac.gui:launch_gui"
 
 [tool.setuptools.packages.find]
 include = ["packmac*"]

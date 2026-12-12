@@ -7,10 +7,9 @@ Generates valid HFS+ (Mac OS Extended) disk images in pure Python without
 
 from __future__ import annotations
 
-import os
 import struct
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 HFS_EPOCH_OFFSET = 2082844800  # seconds from 1904-01-01 to 1970-01-01
@@ -107,7 +106,6 @@ def build_hfsplus(
     ts = _hfs_time(int(epoch if epoch is not None else time.time()))
     vol_name = (volume_name or "PackMac")[:27]
 
-    # Build normalized tree
     nodes: Dict[str, HfsEntry] = {"/": HfsEntry("/", is_dir=True, mode=0o755)}
     children: Dict[str, List[str]] = {"/": []}
 
@@ -144,7 +142,6 @@ def build_hfsplus(
             if norm not in children[parent]:
                 children[parent].append(norm)
 
-    # Assign CNIDs
     cnids: Dict[str, int] = {"/": K_HFS_ROOT_FOLDER_ID}
     next_id = K_HFS_FIRST_USER_CNID
     for p in sorted(nodes):
@@ -152,20 +149,12 @@ def build_hfsplus(
             cnids[p] = next_id
             next_id += 1
 
-    # Lay out file data extents after estimating metadata blocks:
-    # Block 0: boot + primary header
-    # Block 1..alloc_blocks: allocation bitmap
-    # Extents file: 2 blocks (8192 B)
-    # Catalog file: allocated after packing catalog records!
     file_paths = [p for p, n in sorted(nodes.items()) if not n.is_dir and n.data]
     total_file_blocks = sum((len(nodes[p].data) + BLOCK_SIZE - 1) // BLOCK_SIZE for p in file_paths)
 
-    # First calculate catalog B-tree records using placeholder file extents, then fix offsets and repack
     def build_catalog_records(extents_map: Dict[str, List[Tuple[int, int]]]) -> List[Tuple[bytes, bytes]]:
         recs: List[Tuple[bytes, bytes]] = []
-        # Root thread (parent=2, name="")
         recs.append((_catalog_key(K_HFS_ROOT_FOLDER_ID, ""), _thread_record(REC_FOLDER_THREAD, K_HFS_ROOT_PARENT_ID, vol_name)))
-        # Root folder record (parent=1, name=vol_name)
         recs.append((
             _catalog_key(K_HFS_ROOT_PARENT_ID, vol_name),
             struct.pack(
@@ -209,22 +198,20 @@ def build_hfsplus(
                     + rfork,
                 ))
                 recs.append((_catalog_key(cid, ""), _thread_record(REC_FILE_THREAD, pid, bname)))
-        # Sort by (parentID, case-folded unicode name) per HFS+ B-tree key order
+
         def sort_key(kv: Tuple[bytes, bytes]) -> Tuple[int, str]:
             _klen, pid = struct.unpack_from(">HI", kv[0], 0)
             nchars = struct.unpack_from(">H", kv[0], 6)[0]
             uname = kv[0][8: 8 + nchars * 2].decode("utf-16be")
-            return pid, uname.lower()
+            return pid, uname.upper()
 
         recs.sort(key=sort_key)
         return recs
 
     def pack_catalog_btree(recs: List[Tuple[bytes, bytes]]) -> bytes:
-        # Pack records into leaf nodes of BT_NODE_SIZE
-        leaves: List[Tuple[bytes, bytes]] = []  # (first_key, packed_node_bytes)
         leaf_groups: List[List[bytes]] = []
         cur: List[bytes] = []
-        cur_bytes = 14 + 2  # descriptor + free offset
+        cur_bytes = 14 + 2
         for k, v in recs:
             full_rec = k + v
             need = len(full_rec) + 2
@@ -238,7 +225,7 @@ def build_hfsplus(
             leaf_groups.append(cur)
 
         num_leaves = len(leaf_groups)
-        first_keys: List[bytes] = []
+        level_entries: List[Tuple[bytes, int]] = []
         packed_leaves: List[bytes] = []
         for idx, grp in enumerate(leaf_groups):
             node_num = idx + 1
@@ -247,22 +234,43 @@ def build_hfsplus(
             packed_leaves.append(_pack_bt_node(0xFF, 1, f_link, b_link, grp, BT_NODE_SIZE))
             if grp:
                 klen = struct.unpack_from(">H", grp[0], 0)[0]
-                first_keys.append(grp[0][: 2 + klen])
+                level_entries.append((grp[0][: 2 + klen], node_num))
 
-        if num_leaves == 1:
-            tree_depth = 1
-            root_node = 1
-            extra_nodes: List[bytes] = []
-        else:
-            tree_depth = 2
-            root_node = num_leaves + 1
-            idx_recs = [fk + struct.pack(">I", i + 1) for i, fk in enumerate(first_keys)]
-            extra_nodes = [_pack_bt_node(0, 2, 0, 0, idx_recs, BT_NODE_SIZE)]
+        extra_nodes: List[bytes] = []
+        next_node_num = num_leaves + 1
+        height = 1
+        while len(level_entries) > 1:
+            height += 1
+            idx_groups: List[List[Tuple[bytes, int]]] = []
+            icur: List[Tuple[bytes, int]] = []
+            ibytes = 14 + 2
+            for fk, child_num in level_entries:
+                rec = fk + struct.pack(">I", child_num)
+                if icur and ibytes + len(rec) + 2 > BT_NODE_SIZE:
+                    idx_groups.append(icur)
+                    icur = []
+                    ibytes = 14 + 2
+                icur.append((fk, child_num))
+                ibytes += len(rec) + 2
+            if icur:
+                idx_groups.append(icur)
 
+            next_level: List[Tuple[bytes, int]] = []
+            for idx, igrp in enumerate(idx_groups):
+                node_num = next_node_num
+                next_node_num += 1
+                fl = next_node_num if idx + 1 < len(idx_groups) else 0
+                bl = (node_num - 1) if idx > 0 else 0
+                irecs = [fk + struct.pack(">I", cnum) for fk, cnum in igrp]
+                extra_nodes.append(_pack_bt_node(0, height, fl, bl, irecs, BT_NODE_SIZE))
+                next_level.append((igrp[0][0], node_num))
+            level_entries = next_level
+
+        root_node = 1 if num_leaves == 1 else (next_node_num - 1)
         total_nodes = 1 + num_leaves + len(extra_nodes)
         hdr_rec = struct.pack(
             ">HIIIIHHIIHIBBI16I",
-            tree_depth, root_node, len(recs), 1, num_leaves, BT_NODE_SIZE, 516,
+            height, root_node, len(recs), 1, num_leaves, BT_NODE_SIZE, 516,
             total_nodes, 0, 0, BT_NODE_SIZE, 0, 0xBC, 0x06, *([0] * 16),
         )
         user_data = b"\x00" * 128
@@ -277,7 +285,6 @@ def build_hfsplus(
     cat_blocks = (len(dummy_cat) + BLOCK_SIZE - 1) // BLOCK_SIZE
     ext_blocks = (len(extents_bytes) + BLOCK_SIZE - 1) // BLOCK_SIZE
 
-    # Estimate total volume blocks (add slack so bitmap size fits cleanly)
     approx_blocks = 1 + 2 + ext_blocks + cat_blocks + total_file_blocks + 32
     alloc_bytes = max(BLOCK_SIZE, ((approx_blocks + 7) // 8 + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE)
     alloc_blocks = alloc_bytes // BLOCK_SIZE
@@ -296,9 +303,10 @@ def build_hfsplus(
         cur_blk += nblks
 
     cat_bytes = pack_catalog_btree(build_catalog_records(extents_map))
-    assert (len(cat_bytes) + BLOCK_SIZE - 1) // BLOCK_SIZE == cat_blocks
+    if (len(cat_bytes) + BLOCK_SIZE - 1) // BLOCK_SIZE != cat_blocks:
+        raise ValueError("HFS+ catalog B-tree block estimate mismatch")
 
-    used_blocks = cur_blk  # blocks 0 .. cur_blk-1 + last block (alternate volume header)
+    used_blocks = cur_blk
     img = bytearray(total_blocks * BLOCK_SIZE)
     img[ext_start * BLOCK_SIZE: ext_start * BLOCK_SIZE + len(extents_bytes)] = extents_bytes
     img[cat_start * BLOCK_SIZE: cat_start * BLOCK_SIZE + len(cat_bytes)] = cat_bytes
@@ -307,13 +315,11 @@ def build_hfsplus(
         raw = nodes[p].data
         img[sb * BLOCK_SIZE: sb * BLOCK_SIZE + len(raw)] = raw
 
-    # Populate allocation bitmap (MSB-first per byte)
     bitmap = bytearray(alloc_bytes)
     free_count = total_blocks
     for b in range(used_blocks):
         bitmap[b // 8] |= 1 << (7 - (b % 8))
         free_count -= 1
-    # Mark final block (alternate volume header) used
     last_b = total_blocks - 1
     if not (bitmap[last_b // 8] & (1 << (7 - (last_b % 8)))):
         bitmap[last_b // 8] |= 1 << (7 - (last_b % 8))
@@ -354,7 +360,6 @@ def parse_hfsplus(img: bytes) -> Dict[str, object]:
     if img[len(img) - 1024: len(img) - 512] != vh:
         raise ValueError("HFS+ alternate volume header does not match primary header")
 
-    # Read catalog fork extents
     cat_log_sz = struct.unpack_from(">Q", vh, 272)[0]
     cat_buf = bytearray()
     for i in range(8):
@@ -369,9 +374,8 @@ def parse_hfsplus(img: bytes) -> Dict[str, object]:
         raise ValueError("HFS+ catalog node 0 is not a B-tree header node")
     _td, _rn, _lrec, first_leaf, last_leaf, nsz = struct.unpack_from(">HIIIIH", node0, 14)
 
-    # Walk leaf nodes from first_leaf via fLink
     folders_by_id: Dict[int, Tuple[int, str]] = {}
-    items: List[Tuple[int, str, int, bytes]] = []  # (parent_id, name, mode, data)
+    items: List[Tuple[int, str, int, bytes]] = []
     cur_node = first_leaf
     seen_nodes = set()
     while cur_node and cur_node not in seen_nodes:
@@ -413,8 +417,12 @@ def parse_hfsplus(img: bytes) -> Dict[str, object]:
         return "/" + "/".join(reversed(parts))
 
     files: Dict[str, Tuple[int, bytes]] = {}
+    symlinks: Dict[str, str] = {}
     for pid, name, mode, payload in items:
-        files[full_path(pid, name)] = (mode, payload)
+        fp = full_path(pid, name)
+        files[fp] = (mode, payload)
+        if (mode & 0o170000) == 0o120000:
+            symlinks[fp] = payload.decode("utf-8", "replace")
 
     return {
         "volume_name": folders_by_id.get(K_HFS_ROOT_FOLDER_ID, (1, ""))[1],
@@ -424,4 +432,5 @@ def parse_hfsplus(img: bytes) -> Dict[str, object]:
         "file_count": fcnt,
         "folder_count": dcnt,
         "files": files,
+        "symlinks": symlinks,
     }

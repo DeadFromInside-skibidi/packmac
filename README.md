@@ -49,13 +49,16 @@ flowchart LR
 
 | Module | Responsibility |
 |---|---|
-| `packmac/hfsplus.py` | TN1150 HFS+ (`H+` v4) volume builder & reader (primary/backup headers, allocation bitmap, empty extents, multi-leaf+index catalog B-tree) |
+| `packmac/stage.py` | Shared `.app`/staging collector preserving `*.app/` root folders, `.framework` symlinks, host `+x` bits, and BOM/CRLF script cleanup |
+| `packmac/hfsplus.py` | TN1150 HFS+ (`H+` v4) volume builder & reader (primary/backup headers, allocation bitmap, empty extents, multi-level catalog B-tree) |
 | `packmac/dmg.py` | Apple UDIF `.dmg` compressor (`CHUNK_ZERO` / `CHUNK_ZLIB` / `CHUNK_RAW` `mish` chunks, `blkx` XML plist, `koly` 512B trailer, CRC-32) |
 | `packmac/cpio_odc.py` | POSIX ASCII `070707` (`odc`) CPIO + gzip archiver & parser for `.pkg` `Payload` and `Scripts` |
 | `packmac/bom.py` | Apple big-endian `BOMStore` (`BomInfo`, `Paths` B-tree, `HLIndex`, `VIndex`, `Size64`) writer & parser |
-| `packmac/xar.py` | Apple `xar!` (eXtensible ARchive) envelope writer & verifier with SHA-1 TOC + heap checksums |
+| `packmac/xar.py` | Apple `xar!` (eXtensible ARchive) envelope writer & verifier with TOC, archived, and extracted checksums |
 | `packmac/pkg.py` | Component `.pkg` and `--product` `Distribution` product archive builder & verifier |
-| `packmac/macho.py` | Thin 32/64-bit Mach-O + `0xCAFEBABE` Universal Fat inspector & `.app` bundle validator |
+| `packmac/macho.py` | Thin 32/64-bit Mach-O + `0xCAFEBABE` Universal Fat inspector & `.app` bundle validator (`CFBundleExecutable` binary check) |
+| `packmac/inspector.py` | Unified `.dmg`, `.pkg`, `.app`, and Mach-O inspection helper |
+| `packmac/gui.py` | Desktop Tkinter (`ttk`) GUI multitool (`packmac gui` / `packmac-gui`) |
 
 ---
 
@@ -84,9 +87,10 @@ packmac dmg dist\stage -o dist\MyApp.dmg --volume "MyApp"
 # 3. Build a flat .pkg component or GUI Product Archive (--product)
 packmac pkg dist\stage -o dist\MyApp.pkg --id com.example.myapp --version 1.2.0 --product --title "MyApp Installer"
 
-# 4. Verify checksums, B-trees & payloads
+# 4. Verify checksums, B-trees & payloads (or launch the desktop GUI)
 packmac verify dist\MyApp.dmg
 packmac verify dist\MyApp.pkg
+packmac gui
 ```
 
 *(If `packmac` is not on Windows `PATH`, run `python -m packmac ...` instead.)*
@@ -120,10 +124,11 @@ XAR PKG: 4 entries
 
 | Command | Options | Purpose |
 |---|---|---|
-| `packmac dmg <source>` | `-o <out.dmg>` *(req)*, `--volume <name>`, `--no-applications-link` | Build compressed UDIF `.dmg` wrapping an HFS+ volume |
-| `packmac pkg <source>` | `-o <out.pkg>` *(req)*, `--id <bundle-id>` *(req)*, `--version`, `--install-location`, `--scripts <dir>`, `--product`, `--title` | Build flat `.pkg` installer (`--product` emits `Distribution` product archive) |
-| `packmac inspect <target>` | — | Inspect `.dmg` HFS+ entries/modes, `.pkg` XAR streams, `.app` bundle, or Mach-O headers |
-| `packmac verify <target>` | — | Verify `.dmg`, `.pkg`, or `.app` structural integrity and checksums (exits `1` on error) |
+| `packmac dmg <source>` | `-o <out.dmg>` *(req)*, `--volume <name>`, `--no-applications-link` | Build compressed UDIF `.dmg` wrapping an HFS+ volume (preserves `*.app/` when passed directly) |
+| `packmac pkg <source>` | `-o <out.pkg>` *(req)*, `--id <bundle-id>` *(req)*, `--version`, `--install-location`, `--scripts <dir>`, `--product`, `--title`, `--arch` | Build flat `.pkg` installer (`--product` emits `Distribution` product archive) |
+| `packmac inspect <target>` | `--json` | Inspect `.dmg` HFS+ entries/modes, `.pkg` XAR streams, `.app` bundle, or Mach-O headers |
+| `packmac verify <target>` | `--json` | Verify `.dmg`, `.pkg`, or `.app` structural integrity and checksums (exits `1` on error) |
+| `packmac gui` | — | Launch the Windows/macOS/Linux Tkinter GUI multitool |
 
 ---
 

@@ -8,7 +8,6 @@ resource fork XML plist, CRC-32 checksums, and 512-byte ``koly`` trailer.
 
 from __future__ import annotations
 
-import base64
 import os
 import plistlib
 import struct
@@ -16,6 +15,7 @@ import zlib
 from typing import Dict, List, Optional, Tuple
 
 from .hfsplus import HfsEntry, build_hfsplus, parse_hfsplus
+from .stage import collect_stage
 
 KOLY_MAGIC = b"koly"
 MISH_MAGIC = b"mish"
@@ -61,7 +61,6 @@ def build_udif_dmg(raw_disk: bytes, partition_name: str = "disk image (Apple_HFS
         sec += cnt
     runs.append((CHUNK_END, 0, total_sectors, 0, len(data_fork), 0))
 
-    # Build mish table (204-byte header + 40 bytes per run)
     data_crc = zlib.crc32(raw_disk) & 0xFFFFFFFF
     mish = bytearray(204 + len(runs) * 40)
     struct.pack_into(">4sIIQQQII", mish, 0, MISH_MAGIC, 1, 0, 0, total_sectors, 0, 0xFFFFFFFF, len(runs) - 1)
@@ -86,7 +85,6 @@ def build_udif_dmg(raw_disk: bytes, partition_name: str = "disk image (Apple_HFS
     xml_bytes = plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML)
     xml_offset = len(data_fork)
 
-    # Master checksum covers data fork CRC for single-partition UDIF
     master_crc = zlib.crc32(data_fork) & 0xFFFFFFFF
     koly = bytearray(512)
     struct.pack_into(">4sIII", koly, 0, KOLY_MAGIC, 4, 512, 1)
@@ -107,25 +105,15 @@ def build_dmg(
     include_applications_link: bool = True,
     epoch: Optional[int] = None,
 ) -> int:
-    """Create a UDIF ``.dmg`` from *source_dir* (preserving ``.app`` executable bits)."""
+    """Create a UDIF ``.dmg`` from *source_dir* (preserving ``.app`` bundles & symlinks)."""
     entries: List[HfsEntry] = []
-    base = os.path.normpath(source_dir)
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames.sort()
-        rel_dir = os.path.relpath(dirpath, base).replace("\\", "/")
-        if rel_dir != ".":
-            entries.append(HfsEntry(path="/" + rel_dir, is_dir=True, mode=0o755))
-        for fn in sorted(filenames):
-            full = os.path.join(dirpath, fn)
-            rel_f = fn if rel_dir == "." else f"{rel_dir}/{fn}"
-            with open(full, "rb") as fh:
-                data = fh.read()
-            is_exec = (
-                "/Contents/MacOS/" in ("/" + rel_f)
-                or data[:2] == b"#!"
-                or data[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
-            )
-            entries.append(HfsEntry(path="/" + rel_f, data=data, mode=0o755 if is_exec else 0o644))
+    for item in collect_stage(source_dir):
+        if item.is_dir:
+            entries.append(HfsEntry(path="/" + item.rel_path, is_dir=True, mode=item.mode))
+        elif item.is_symlink:
+            entries.append(HfsEntry(path="/" + item.rel_path, is_symlink=True, link_target=item.link_target))
+        else:
+            entries.append(HfsEntry(path="/" + item.rel_path, data=item.data, mode=item.mode))
 
     if include_applications_link:
         entries.append(HfsEntry(path="/Applications", is_symlink=True, link_target="/Applications"))
