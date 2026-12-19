@@ -26,7 +26,7 @@ def inspect_target(target: str) -> Dict[str, Any]:
     with open(target, "rb") as fh:
         raw = fh.read()
 
-    if ext == ".dmg":
+    if ext == ".dmg" or (len(raw) >= 512 and raw[-512:-508] == b"koly"):
         _disk, hfs = extract_dmg_payload(raw)
         files_summary = {p: (m, len(d)) for p, (m, d) in hfs["files"].items()}  # type: ignore[union-attr]
         return {
@@ -41,7 +41,7 @@ def inspect_target(target: str) -> Dict[str, Any]:
             "problems": [],
         }
 
-    if ext == ".pkg":
+    if ext == ".pkg" or raw[:4] == b"xar!":
         files, probs = parse_xar(raw)
         prefix = ""
         if "Distribution" in files:

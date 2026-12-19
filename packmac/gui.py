@@ -9,6 +9,7 @@ Provides a clean, Windows-10-style tabbed dialog UI (``ttk``) for:
 from __future__ import annotations
 
 import os
+import re
 import sys
 import traceback
 from typing import List
@@ -77,7 +78,7 @@ def launch_gui() -> None:
     cfg.columnconfigure(3, weight=1)
 
     def _pick_source() -> None:
-        p = filedialog.askdirectory(title="Select .app Bundle or Staging Folder")
+        p = filedialog.askdirectory(parent=root, title="Select .app Bundle or Staging Folder")
         if p:
             src_var.set(p)
             bn = os.path.basename(os.path.normpath(p))
@@ -110,7 +111,7 @@ def launch_gui() -> None:
                 sc_row,
                 text="...",
                 width=3,
-                command=lambda: scripts_var.set(filedialog.askdirectory(title="Select Scripts Dir") or scripts_var.get()),
+                command=lambda: scripts_var.set(filedialog.askdirectory(parent=root, title="Select Scripts Dir") or scripts_var.get()),
             ).pack(side="left")
         else:
             ttk.Entry(cfg, textvariable=v2).grid(row=r, column=3, sticky="ew", pady=3)
@@ -125,15 +126,15 @@ def launch_gui() -> None:
     def _run_build() -> None:
         src = src_var.get().strip()
         if not src:
-            messagebox.showwarning("Missing Source", "Select a .app bundle or staging folder first.")
+            messagebox.showwarning("Missing Source", "Select a .app bundle or staging folder first.", parent=root)
             return
         if not (make_dmg.get() or make_pkg.get()):
-            messagebox.showwarning("No Target", "Select at least one output format (.dmg or .pkg).")
+            messagebox.showwarning("No Target", "Select at least one output format (.dmg or .pkg).", parent=root)
             return
         try:
             out_dir = out_dir_var.get().strip() or "dist"
             vol = vol_var.get().strip() or "PackMac"
-            slug = vol.replace(" ", "-")
+            slug = re.sub(r'[<>:"/\\|?*\s]+', "-", vol).strip("-.") or "PackMac"
             if make_dmg.get():
                 dmg_p = os.path.join(out_dir, f"{slug}.dmg")
                 sz = build_dmg(src, dmg_p, volume_name=vol, include_applications_link=apps_link.get())
@@ -161,12 +162,18 @@ def launch_gui() -> None:
             status_var.set("Build & verification succeeded")
         except Exception as exc:
             _log(f"[ERROR] {exc}\n{traceback.format_exc(limit=2)}")
-            messagebox.showerror("Build Failed", str(exc))
+            status_var.set("Build failed")
+            messagebox.showerror("Build Failed", str(exc), parent=root)
 
     ttk.Button(opts, text="Build & Verify", command=_run_build).pack(side="right")
 
-    log_box = tk.Text(tab_build, height=11, wrap="word", state="disabled", font=("Consolas", 9))
-    log_box.pack(fill="both", expand=True)
+    log_frame = ttk.Frame(tab_build)
+    log_frame.pack(fill="both", expand=True)
+    log_box = tk.Text(log_frame, height=11, wrap="word", state="disabled", font=("Consolas", 9))
+    log_vsb = ttk.Scrollbar(log_frame, orient="vertical", command=log_box.yview)
+    log_box.configure(yscrollcommand=log_vsb.set)
+    log_box.pack(side="left", fill="both", expand=True)
+    log_vsb.pack(side="right", fill="y")
 
     # ------------------------------------------------------------------ #
     # Tab 2: Inspect & Verify
@@ -179,8 +186,13 @@ def launch_gui() -> None:
     itop.pack(fill="x", pady=(0, 8))
     ttk.Entry(itop, textvariable=ins_var).pack(side="left", fill="x", expand=True, padx=(0, 6))
 
-    isummary = tk.Text(tab_ins, height=7, wrap="word", state="disabled", font=("Consolas", 9))
-    isummary.pack(fill="x", pady=(0, 8))
+    isum_frame = ttk.Frame(tab_ins)
+    isum_frame.pack(fill="x", pady=(0, 8))
+    isummary = tk.Text(isum_frame, height=7, wrap="word", state="disabled", font=("Consolas", 9))
+    isum_vsb = ttk.Scrollbar(isum_frame, orient="vertical", command=isummary.yview)
+    isummary.configure(yscrollcommand=isum_vsb.set)
+    isummary.pack(side="left", fill="both", expand=True)
+    isum_vsb.pack(side="right", fill="y")
 
     tframe = ttk.Frame(tab_ins)
     tframe.pack(fill="both", expand=True)
@@ -199,7 +211,9 @@ def launch_gui() -> None:
     vsb.pack(side="right", fill="y")
 
     def _inspect(path: str | None = None) -> None:
-        target = (path or ins_var.get()).strip()
+        if path == "":
+            return
+        target = (ins_var.get() if path is None else path).strip()
         if not target:
             return
         ins_var.set(target)
@@ -231,13 +245,21 @@ def launch_gui() -> None:
             else:
                 lines.append(f"Format: {res['format']} | Arches: {', '.join(res['arches'])}")
 
+            if res["kind"] != "app":
+                for p in res.get("problems", []):
+                    lines.append(f"PROBLEM: {p}")
+
             isummary.configure(state="normal")
             isummary.delete("1.0", "end")
             isummary.insert("1.0", "\n".join(lines))
             isummary.configure(state="disabled")
-            status_var.set(f"Inspected {os.path.basename(target)}")
+            n_probs = len(res.get("problems", []))
+            status_var.set(
+                f"Inspected {os.path.basename(target)} ({n_probs} problem(s))"
+                if n_probs else f"Inspected {os.path.basename(target)} [OK]"
+            )
         except Exception as exc:
-            messagebox.showerror("Inspection Failed", str(exc))
+            messagebox.showerror("Inspection Failed", str(exc), parent=root)
             status_var.set("Inspection failed")
 
     ttk.Button(
@@ -245,6 +267,7 @@ def launch_gui() -> None:
         text="Open File...",
         command=lambda: _inspect(
             filedialog.askopenfilename(
+                parent=root,
                 title="Select .dmg, .pkg, or Mach-O",
                 filetypes=[("macOS packages & binaries", "*.dmg *.pkg *"), ("All files", "*.*")],
             )
@@ -253,7 +276,7 @@ def launch_gui() -> None:
     ttk.Button(
         itop,
         text="Open .app...",
-        command=lambda: _inspect(filedialog.askdirectory(title="Select .app Bundle")),
+        command=lambda: _inspect(filedialog.askdirectory(parent=root, title="Select .app Bundle")),
     ).pack(side="left", padx=(0, 4))
     ttk.Button(itop, text="Verify", command=_inspect).pack(side="left")
 
